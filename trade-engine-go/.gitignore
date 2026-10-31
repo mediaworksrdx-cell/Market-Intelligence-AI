@@ -1,0 +1,6 @@
+# Binaries
+*.exe
+*-linux
+trade-engine
+trade-engine.exe
+trade-engine-linux
