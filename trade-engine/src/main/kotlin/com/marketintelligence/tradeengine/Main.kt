@@ -851,6 +851,12 @@ fun main() {
                 call.respond(quote)
             }
 
+            get("/fno/spot") {
+                val symbol = call.request.queryParameters["symbol"] ?: "SPX"
+                val quote = com.marketintelligence.tradeengine.service.FnoService.getQuote(symbol)
+                call.respond(quote)
+            }
+
             get("/fno/chain") {
                 val symbol = call.request.queryParameters["symbol"] ?: "SPX"
                 val expiry = call.request.queryParameters["expiry"]
@@ -861,6 +867,30 @@ fun main() {
             get("/fno/status") {
                 val status = com.marketintelligence.tradeengine.service.FnoService.getStatus()
                 call.respond(status)
+            }
+
+            // Institutional Smart Money Concepts (SMC) Engine Route
+            get("/smc/analyze") {
+                val symbolParam = call.request.queryParameters["symbol"] ?: "NIFTY"
+                val timeframe = call.request.queryParameters["timeframe"] ?: "1H"
+                val from = call.request.queryParameters["from"]?.toLongOrNull() ?: (System.currentTimeMillis() - 60L * 24 * 3600 * 1000L)
+                val to = call.request.queryParameters["to"]?.toLongOrNull() ?: System.currentTimeMillis()
+
+                val candles = try {
+                    candleService.getCandles(symbolParam, timeframe)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+
+                val finalCandles = if (candles.size >= 10) {
+                    candles
+                } else {
+                    generateFallbackCandles(symbolParam, timeframe, getDefaultPrice(symbolParam))
+                }
+
+                val smcEngine = com.marketintelligence.tradeengine.engine.SMCEngine()
+                val result = smcEngine.analyze(finalCandles)
+                call.respond(result)
             }
 
             get("/instruments") {

@@ -35,13 +35,13 @@ object AppConfig {
     val accessToken: String = properties.getProperty("ZERODHA_ACCESS_TOKEN", System.getenv("ZERODHA_ACCESS_TOKEN") ?: "")
 
     // --- CoinGecko API Credentials --- //
-    val coingeckoApiKey: String = properties.getProperty("COINGECKO_API_KEY", System.getenv("COINGECKO_API_KEY") ?: "CG-TDEGaehYzYVRpRvSnWr77Ybp")
+    val coingeckoApiKey: String = properties.getProperty("COINGECKO_API_KEY", System.getenv("COINGECKO_API_KEY") ?: "")
 
     // --- Massive / Polygon API Credentials --- //
-    val massiveApiKey: String = properties.getProperty("MASSIVE_API_KEY", System.getenv("MASSIVE_API_KEY") ?: "Lcz6VOZUXzeoxZghYy3V3FfgATTdpyvm")
+    val massiveApiKey: String = properties.getProperty("MASSIVE_API_KEY", System.getenv("MASSIVE_API_KEY") ?: "")
 
     // --- Twelve Data API Credentials (for US Stocks & Index EOD Data) --- //
-    val twelveDataApiKey: String = properties.getProperty("TWELVE_DATA_API_KEY", properties.getProperty("TD_API_KEY", System.getenv("TWELVE_DATA_API_KEY") ?: "3c6252df98714218a5e24b09be3c6ad4"))
+    val twelveDataApiKey: String = properties.getProperty("TWELVE_DATA_API_KEY", properties.getProperty("TD_API_KEY", System.getenv("TWELVE_DATA_API_KEY") ?: ""))
 
     // --- Twelve Data F&O Dedicated Credentials (Isolated from General Trade Engine) --- //
     val twelveDataFnoApiKey: String = properties.getProperty("TWELVE_DATA_FNO_API_KEY", properties.getProperty("TD_FNO_API_KEY", System.getenv("TWELVE_DATA_FNO_API_KEY") ?: twelveDataApiKey))

@@ -1,12 +1,12 @@
 package com.marketintelligence.tradeengine.service
 
 import com.marketintelligence.tradeengine.config.AppConfig
+import com.marketintelligence.tradeengine.tickCache
+import com.marketintelligence.tradeengine.getDefaultPrice
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.longOrNull
 import org.slf4j.LoggerFactory
 import java.net.HttpURLConnection
 import java.net.URL
@@ -122,9 +122,32 @@ object FnoService {
             return cached.second
         }
 
-        // 1. Try Dedicated Twelve Data F&O Key
+        // 1. Check Kite Live Ticks (Highest Priority for Indian Markets)
+        val kiteMatch = tickCache.values.firstOrNull {
+            val s = it.symbol.uppercase()
+            s == symUpper ||
+            s.removeSuffix(".NS") == symUpper ||
+            s.replace(" ", "") == symUpper.replace(" ", "") ||
+            (symUpper == "NIFTY" && s.contains("NIFTY 50")) ||
+            (symUpper == "BANKNIFTY" && s.contains("BANK"))
+        }
+
+        if (kiteMatch != null && kiteMatch.ltp > 0.0) {
+            val quote = FnoQuoteDto(
+                symbol = symUpper,
+                price = (kiteMatch.ltp * 100).roundToLong() / 100.0,
+                change = (kiteMatch.change * 100).roundToLong() / 100.0,
+                changePercent = (kiteMatch.changePercent * 100).roundToLong() / 100.0,
+                timestamp = kiteMatch.timestamp,
+                source = "trade-engine-kite"
+            )
+            quoteCache[symUpper] = Pair(now, quote)
+            return quote
+        }
+
+        // 2. Query Twelve Data (Priority for US Equities / Indices)
         val apiKey = AppConfig.twelveDataFnoApiKey
-        if (apiKey.isNotBlank()) {
+        if (apiKey.isNotBlank() && (symUpper in listOf("SPX", "NDX", "DJI", "VIX", "AAPL", "NVDA", "MSFT", "TSLA", "META", "AMZN", "GOOGL"))) {
             try {
                 val tdSym = when (symUpper) {
                     "SPX" -> "SPX"
@@ -166,13 +189,15 @@ object FnoService {
             }
         }
 
-        // 2. Yahoo Finance Failover
+        // 3. Yahoo Finance Failover
         try {
             val ySym = when (symUpper) {
                 "SPX" -> "^GSPC"
                 "NDX" -> "^NDX"
                 "DJI" -> "^DJI"
                 "VIX" -> "^VIX"
+                "NIFTY", "NIFTY50" -> "^NSEI"
+                "BANKNIFTY" -> "^NSEBANK"
                 else -> symUpper
             }
             val url = URL("https://query1.finance.yahoo.com/v8/finance/chart/$ySym?interval=1d&range=1d")
@@ -210,27 +235,15 @@ object FnoService {
             logger.warn("[FnoService] Notice querying Yahoo for $symUpper: ${e.message}")
         }
 
-        // 3. Fallback Benchmark Quote
-        val basePrice = when (symUpper) {
-            "SPX" -> 5890.75
-            "NDX" -> 20520.40
-            "NVDA" -> 142.50
-            "AAPL" -> 232.80
-            "MSFT" -> 428.50
-            "TSLA" -> 260.40
-            "AMZN" -> 188.60
-            "GOOGL" -> 166.20
-            "META" -> 595.00
-            "AMD" -> 156.30
-            else -> 100.0
-        }
+        // 4. Institutional Baseline Fallback
+        val basePrice = getDefaultPrice(symUpper)
         val quote = FnoQuoteDto(
             symbol = symUpper,
             price = basePrice,
             change = 0.0,
             changePercent = 0.0,
             timestamp = now,
-            source = "catalog-fallback"
+            source = "trade-engine-baseline"
         )
         return quote
     }
@@ -251,7 +264,12 @@ object FnoService {
         val spot = quote.price
 
         val step = when {
+            symUpper in listOf("NIFTY", "NIFTY 50", "NIFTY50") -> 50.0
+            symUpper in listOf("BANKNIFTY", "BANK NIFTY", "NIFTY BANK") -> 100.0
+            symUpper in listOf("FINNIFTY", "NIFTY FIN SERVICE") -> 50.0
             symUpper == "SPX" || symUpper == "NDX" -> 25.0
+            spot >= 10000 -> 100.0
+            spot >= 2000 -> 50.0
             spot >= 500 -> 10.0
             spot >= 100 -> 5.0
             spot >= 50 -> 2.5
@@ -259,13 +277,23 @@ object FnoService {
         }
 
         val atmStrike = (round(spot / step) * step)
-        val lotSize = if (symUpper == "SPX" || symUpper == "NDX" || spot < 1000) 100 else 50
-        val strikes = mutableListOf<FnoStrikeDto>()
+        val lotSize = when {
+            symUpper in listOf("NIFTY", "NIFTY 50", "NIFTY50") -> 75
+            symUpper in listOf("BANKNIFTY", "BANK NIFTY", "NIFTY BANK") -> 30
+            symUpper in listOf("FINNIFTY") -> 65
+            symUpper in listOf("SPX", "NDX") -> 100
+            spot < 1000 -> 100
+            else -> 50
+        }
 
+        val strikes = mutableListOf<FnoStrikeDto>()
         var totalCallOI = 0L
         var totalPutOI = 0L
         var totalCallVol = 0L
         var totalPutVol = 0L
+
+        val ivBase = if (symUpper.contains("NIFTY")) 13.5 else 16.5
+        val daysToExpiry = 7.0
 
         for (i in -10..10) {
             val k = (atmStrike + i * step)
@@ -285,7 +313,7 @@ object FnoService {
             totalCallVol += callVol
             totalPutVol += putVol
 
-            val delta = max(0.01, min(0.99, 0.5 - d * 2.5))
+            val greeks = calculateGreeks(spot, k, daysToExpiry, ivBase)
 
             strikes.add(
                 FnoStrikeDto(
@@ -300,11 +328,11 @@ object FnoService {
                         ask = callLtp + 0.10,
                         volume = callVol,
                         openInterest = callOI,
-                        impliedVolatility = 16.5,
-                        delta = (delta * 1000).roundToLong() / 1000.0,
-                        gamma = 0.005,
-                        theta = -0.15,
-                        vega = 0.22,
+                        impliedVolatility = ivBase,
+                        delta = greeks.callDelta,
+                        gamma = greeks.gamma,
+                        theta = greeks.thetaCall,
+                        vega = greeks.vega,
                         isITM = spot > k,
                         isATM = isAtm,
                         isOTM = spot <= k
@@ -319,11 +347,11 @@ object FnoService {
                         ask = putLtp + 0.10,
                         volume = putVol,
                         openInterest = putOI,
-                        impliedVolatility = 18.2,
-                        delta = ((delta - 1.0) * 1000).roundToLong() / 1000.0,
-                        gamma = 0.005,
-                        theta = -0.14,
-                        vega = 0.22,
+                        impliedVolatility = ivBase + 1.2,
+                        delta = greeks.putDelta,
+                        gamma = greeks.gamma,
+                        theta = greeks.thetaPut,
+                        vega = greeks.vega,
                         isITM = spot < k,
                         isATM = isAtm,
                         isOTM = spot >= k
@@ -354,4 +382,62 @@ object FnoService {
         chainCache[cacheKey] = Pair(now, chain)
         return chain
     }
+
+    // Black-Scholes Greeks Engine
+    private fun cdf(x: Double): Double {
+        val a1 = 0.254829592
+        val a2 = -0.284496736
+        val a3 = 1.421413741
+        val a4 = -1.453152027
+        val a5 = 1.061405429
+        val p = 0.3275911
+
+        val sign = if (x < 0) -1.0 else 1.0
+        val absX = abs(x) / sqrt(2.0)
+        val t = 1.0 / (1.0 + p * absX)
+        val erf = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * exp(-absX * absX)
+        return 0.5 * (1.0 + sign * erf)
+    }
+
+    private fun pdf(x: Double): Double = (1.0 / sqrt(2.0 * PI)) * exp(-0.5 * x * x)
+
+    private data class Greeks(
+        val callDelta: Double,
+        val putDelta: Double,
+        val gamma: Double,
+        val thetaCall: Double,
+        val thetaPut: Double,
+        val vega: Double
+    )
+
+    private fun calculateGreeks(s: Double, k: Double, tDays: Double, ivPct: Double, r: Double = 0.065): Greeks {
+        val t = max(1.0 / 365.0, tDays / 365.0)
+        val sigma = max(0.05, ivPct / 100.0)
+        val d1 = (ln(s / k) + (r + 0.5 * sigma * sigma) * t) / (sigma * sqrt(t))
+        val d2 = d1 - sigma * sqrt(t)
+
+        val nd1 = cdf(d1)
+        val nd2 = cdf(d2)
+        val npd1 = pdf(d1)
+
+        val callDelta = nd1
+        val putDelta = nd1 - 1.0
+        val gamma = npd1 / (s * sigma * sqrt(t))
+        val vega = (s * sqrt(t) * npd1) / 100.0
+
+        val thetaCall = (-(s * npd1 * sigma) / (2.0 * sqrt(t)) - r * k * exp(-r * t) * nd2) / 365.0
+        val thetaPut = (-(s * npd1 * sigma) / (2.0 * sqrt(t)) + r * k * exp(-r * t) * (1.0 - nd2)) / 365.0
+
+        return Greeks(
+            callDelta = round3(callDelta),
+            putDelta = round3(putDelta),
+            gamma = round4(gamma),
+            thetaCall = round3(thetaCall),
+            thetaPut = round3(thetaPut),
+            vega = round3(vega)
+        )
+    }
+
+    private fun round3(v: Double): Double = (v * 1000.0).let { Math.round(it) / 1000.0 }
+    private fun round4(v: Double): Double = (v * 10000.0).let { Math.round(it) / 10000.0 }
 }

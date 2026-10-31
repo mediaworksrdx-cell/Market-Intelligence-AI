@@ -17,6 +17,58 @@ data class FVGResult(
 )
 
 @Serializable
+data class FairValueGap(
+    val id: String,
+    val direction: FVGDirection,
+    val top: Double,
+    val bottom: Double,
+    val cePrice: Double,
+    val candleIndex: Int,
+    val timestamp: Long,
+    val isMitigated: Boolean,
+    val isInverse: Boolean = false
+)
+
+@Serializable
+data class BreakerBlock(
+    val id: String,
+    val direction: FVGDirection,
+    val top: Double,
+    val bottom: Double,
+    val originTimestamp: Long,
+    val brokenTimestamp: Long,
+    val isMitigated: Boolean = false
+)
+
+@Serializable
+data class LiquiditySweep(
+    val type: String,
+    val sweepPrice: Double,
+    val levelPrice: Double,
+    val candleIndex: Int,
+    val timestamp: Long
+)
+
+@Serializable
+data class SmcSetup(
+    val id: String,
+    val name: String,
+    val strategyType: String,
+    val direction: String,
+    val entryPrice: Double,
+    val stopLoss: Double,
+    val target1: Double,
+    val target2: Double,
+    val riskReward: Double,
+    val conviction: Int,
+    val candleIndex: Int,
+    val formationTime: Long,
+    val confirmationTime: Long,
+    val isMitigated: Boolean = false,
+    val explanation: String
+)
+
+@Serializable
 data class SMCAnalysisResult(
     val bias: MarketBias,
     val swingPoints: List<SwingPoint>,
@@ -24,7 +76,11 @@ data class SMCAnalysisResult(
     val orderBlocks: List<OrderBlock>,
     val liquidityZones: List<LiquidityZone>,
     val premiumDiscountZone: PremiumDiscountZone?,
-    val explanation: ExplanationComponent
+    val explanation: ExplanationComponent,
+    val fairValueGaps: List<FairValueGap> = emptyList(),
+    val breakerBlocks: List<BreakerBlock> = emptyList(),
+    val liquiditySweeps: List<LiquiditySweep> = emptyList(),
+    val setups: List<SmcSetup> = emptyList()
 )
 
 @Serializable
