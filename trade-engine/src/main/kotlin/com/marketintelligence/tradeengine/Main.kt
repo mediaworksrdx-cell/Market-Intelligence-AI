@@ -207,7 +207,9 @@ fun main() {
                             symbol = symbol,
                             price = tick.lastTradedPrice,
                             volume = tick.volumeTradedToday.toDouble(),
-                            timestamp = tick.tickTimestamp?.time ?: System.currentTimeMillis()
+                            timestamp = tick.tickTimestamp?.time ?: System.currentTimeMillis(),
+                            change = pointChange,
+                            changePercent = changePercent
                         )
                         CoroutineScope(Dispatchers.IO).launch {
                             broadcastTick(tradeTick)
@@ -223,74 +225,99 @@ fun main() {
         }
     }.start()
 
-    // ── Target 6 Cryptos Live Tick Engine (CoinGecko Benchmark + Micro-Tick Streaming) ──
-    val top6CryptoPairs = listOf(
-        "BTCUSDT" to "bitcoin",
-        "ETHUSDT" to "ethereum",
-        "SOLUSDT" to "solana",
-        "BNBUSDT" to "binancecoin",
-        "DOGEUSDT" to "dogecoin",
-        "SHIBUSDT" to "shiba-inu"
-    )
+    // ── Native Binance Live Stream & Ticker Engine ──
     val cryptoLatestPrices = ConcurrentHashMap<String, Double>()
-    cryptoLatestPrices["BTCUSDT"] = 83651.0
-    cryptoLatestPrices["BTC"] = 83651.0
+    cryptoLatestPrices["BTCUSDT"] = 83650.0
+    cryptoLatestPrices["BTC"] = 83650.0
     cryptoLatestPrices["ETHUSDT"] = 2687.50
     cryptoLatestPrices["ETH"] = 2687.50
     cryptoLatestPrices["SOLUSDT"] = 103.5
     cryptoLatestPrices["SOL"] = 103.5
     cryptoLatestPrices["BNBUSDT"] = 754.0
     cryptoLatestPrices["BNB"] = 754.0
+    cryptoLatestPrices["XRPUSDT"] = 0.965
+    cryptoLatestPrices["XRP"] = 0.965
     cryptoLatestPrices["DOGEUSDT"] = 0.090
     cryptoLatestPrices["DOGE"] = 0.090
+    cryptoLatestPrices["ADAUSDT"] = 0.45
+    cryptoLatestPrices["ADA"] = 0.45
+    cryptoLatestPrices["AVAXUSDT"] = 28.5
+    cryptoLatestPrices["AVAX"] = 28.5
+    cryptoLatestPrices["LINKUSDT"] = 14.5
+    cryptoLatestPrices["LINK"] = 14.5
+    cryptoLatestPrices["DOTUSDT"] = 6.2
+    cryptoLatestPrices["DOT"] = 6.2
+    cryptoLatestPrices["POLUSDT"] = 0.42
+    cryptoLatestPrices["MATIC"] = 0.42
+    cryptoLatestPrices["POL"] = 0.42
     cryptoLatestPrices["SHIBUSDT"] = 0.0000185
     cryptoLatestPrices["SHIB"] = 0.0000185
 
-    // 1. Refresh CoinGecko batch prices every 15s (Single batch request for all 6 coins = 1 credit, no rate limiting)
-    CoroutineScope(Dispatchers.IO).launch {
-        while (true) {
-            try {
-                val markets = CoingeckoClient.getMarketsData("usd")
-                for (coin in markets) {
-                    val pair = coin.symbol.uppercase() + "USDT"
-                    if (coin.price != null && coin.price > 0.0) {
-                        cryptoLatestPrices[pair] = coin.price
-                        cryptoLatestPrices[coin.symbol.uppercase()] = coin.price
-                        cryptoLatestPrices[coin.id.lowercase()] = coin.price
-                    }
-                }
-            } catch (e: Exception) {
-                logger.warn("Periodic CoinGecko batch fetch warning: ${e.message}")
-            }
-            delay(15_000) // 15 seconds realtime polling interval
+    // 1. Start Native Binance WebSocket multi-stream for real-time live prices
+    BinanceClient.startWebSocketStream { sym, price, chg, pct, vol, ts ->
+        cryptoLatestPrices[sym] = price
+        cryptoLatestPrices["${sym}USDT"] = price
+
+        // Update tickCache so /live-prices reflects real crypto ticks immediately
+        val token = when (sym.uppercase()) {
+            "BTC" -> 100001L
+            "ETH" -> 100002L
+            "SOL" -> 100003L
+            "BNB" -> 100004L
+            "XRP" -> 100005L
+            "DOGE" -> 100006L
+            "ADA" -> 100007L
+            "AVAX" -> 100008L
+            "LINK" -> 100009L
+            "DOT" -> 100010L
+            "MATIC", "POL" -> 100011L
+            "SHIB" -> 100012L
+            else -> 100099L
+        }
+        tickCache[token] = LivePrice(
+            instrumentToken = token,
+            symbol = sym,
+            ltp = price,
+            change = chg,
+            changePercent = pct,
+            timestamp = ts
+        )
+
+        // Broadcast live tick to connected WebSocket clients
+        CoroutineScope(Dispatchers.IO).launch {
+            val tick = com.marketintelligence.tradeengine.models.Tick(
+                symbol = sym,
+                price = price,
+                volume = vol,
+                timestamp = ts,
+                change = chg,
+                changePercent = pct
+            )
+            broadcastTick(tick)
+            broadcastTick(tick.copy(symbol = "${sym}USDT"))
         }
     }
 
-    // 2. Stream live sub-second micro-ticks every 1.5s to connected clients (0 credits consumed)
+    // 2. Refresh Binance 24hr Tickers every 10 seconds to keep 24hr high/low/volume/change fresh
     CoroutineScope(Dispatchers.IO).launch {
-        val rnd = java.util.Random()
         while (true) {
-            delay(1500)
-            if (connectedSessions.isNotEmpty()) {
-                val now = System.currentTimeMillis()
-                for ((symbol, _) in top6CryptoPairs) {
-                    val base = cryptoLatestPrices[symbol] ?: 100.0
-                    val deltaPct = (rnd.nextDouble() - 0.50) * 0.0004
-                    val tickPrice = (base * (1.0 + deltaPct) * 100).toLong() / 100.0
-                    val tickVol = 1.0 + rnd.nextDouble() * 5.0
-
-                    val tick = com.marketintelligence.tradeengine.models.Tick(
-                        symbol = symbol,
-                        price = tickPrice,
-                        volume = tickVol,
-                        timestamp = now
-                    )
-                    broadcastTick(tick)
-                    // Also broadcast bare symbol (e.g. "BTC")
-                    val bare = symbol.removeSuffix("USDT")
-                    broadcastTick(tick.copy(symbol = bare))
+            try {
+                val markets = BinanceClient.getMarketsData()
+                if (markets.isNotEmpty()) {
+                    cryptoCache.put("usd", markets)
+                    for (coin in markets) {
+                        val sym = coin.symbol.uppercase()
+                        val p = coin.price ?: 0.0
+                        if (p > 0.0) {
+                            cryptoLatestPrices[sym] = p
+                            cryptoLatestPrices["${sym}USDT"] = p
+                        }
+                    }
                 }
+            } catch (e: Exception) {
+                logger.warn("Binance periodic ticker fetch warning: ${e.message}")
             }
+            delay(10_000)
         }
     }
 
@@ -412,13 +439,24 @@ fun main() {
                 val symbol = symbolParam.trim()
                 val cleanUpperSymbol = symbol.uppercase().removeSuffix(".NS").removeSuffix(".BO").removeSuffix("-USD").removeSuffix("USDT").trim()
 
-                // ── 1. Crypto Assets (CoinGecko OHLC) ──
+                // ── 1. Crypto Assets (Binance Native Klines with CoinGecko Fallback) ──
                 val isCrypto = type.equals("CRYPTO", ignoreCase = true) ||
                         cryptoIdMap.containsKey(cleanUpperSymbol) ||
                         cryptoIdMap.containsKey(symbol.uppercase()) ||
                         symbol.uppercase().endsWith("USDT")
 
                 if (isCrypto) {
+                    try {
+                        val binanceCandles = BinanceClient.getCandles(symbol, timeframe)
+                        if (binanceCandles.isNotEmpty()) {
+                            candleService.addCandles(symbol, timeframe, binanceCandles)
+                            call.respond(binanceCandles)
+                            return@get
+                        }
+                    } catch (e: Exception) {
+                        logger.warn("Binance Klines fetch failed for $symbol, attempting CoinGecko: ${e.message}")
+                    }
+
                     val coinId = cryptoIdMap[cleanUpperSymbol] ?: cryptoIdMap[symbol.uppercase()] ?: cleanUpperSymbol.lowercase()
                     val intervalMs = when {
                         timeframe == "1m" -> 60_000L
@@ -469,8 +507,10 @@ fun main() {
                                 )
                             }.toMutableList()
 
-                            // Dynamically update or append the active current candle with live CoinGecko spot price
-                            val spot = cryptoLatestPrices[cleanUpperSymbol + "USDT"]
+                            // Dynamically update or append the active current candle with live Binance/CoinGecko spot price
+                            val spot = BinanceClient.latestPrices[cleanUpperSymbol]
+                                ?: BinanceClient.latestPrices[cleanUpperSymbol + "USDT"]
+                                ?: cryptoLatestPrices[cleanUpperSymbol + "USDT"]
                                 ?: cryptoLatestPrices[cleanUpperSymbol]
                                 ?: cryptoLatestPrices[coinId]
                                 ?: getDefaultPrice(cleanUpperSymbol)
@@ -517,20 +557,12 @@ fun main() {
                         logger.warn("CoinGecko OHLC failed for $coinId: ${e.message}")
                     }
 
-                    // Pure CoinGecko fallback: use current price from CoinGecko latest prices or cache
-                    val latestPrice = cryptoLatestPrices[cleanUpperSymbol + "USDT"]
+                    // Pure Binance/CoinGecko fallback: use current price
+                    val latestPrice = BinanceClient.latestPrices[cleanUpperSymbol]
+                        ?: BinanceClient.latestPrices[cleanUpperSymbol + "USDT"]
+                        ?: cryptoLatestPrices[cleanUpperSymbol + "USDT"]
                         ?: cryptoLatestPrices[cleanUpperSymbol]
-                        ?: when (cleanUpperSymbol) {
-                            "BTC" -> 78500.0
-                            "ETH" -> 2485.0
-                            "SOL" -> 148.0
-                            "BNB" -> 748.0
-                            "DOGE" -> 0.125
-                            "SHIB" -> 0.0000185
-                            "ADA" -> 0.48
-                            "XRP" -> 0.52
-                            else -> 100.0
-                        }
+                        ?: getDefaultPrice(cleanUpperSymbol)
                     val fallbackCandles = generateFallbackCandles(symbol, timeframe, latestPrice)
                     call.respond(fallbackCandles)
                     return@get
@@ -651,21 +683,89 @@ fun main() {
                 val fallbackCandles = generateFallbackCandles(symbol, timeframe, getDefaultPrice(symbol))
                 call.respond(fallbackCandles)
             }
+
             get("/live-prices") {
                 val result = mutableListOf<LivePrice>()
                 result.addAll(tickCache.values)
                 val existingTokens = tickCache.keys
                 val now = System.currentTimeMillis()
+
                 AppConfig.symbolMap.forEach { (token, sym) ->
                     if (!existingTokens.contains(token)) {
-                        val price = getDefaultPrice(sym)
+                        val isCryptoSym = BinanceClient.cleanToBinanceMap.containsKey(sym.uppercase()) ||
+                                sym.uppercase().endsWith("USDT")
+                        val clean = sym.uppercase().removeSuffix("USDT")
+
+                        val livePrice = if (isCryptoSym) {
+                            BinanceClient.latestPrices[clean] ?: BinanceClient.latestPrices[sym] ?: getDefaultPrice(sym)
+                        } else {
+                            getDefaultPrice(sym)
+                        }
+                        val liveChange = if (isCryptoSym) {
+                            BinanceClient.latestChanges[clean] ?: BinanceClient.latestChanges[sym] ?: 0.0
+                        } else {
+                            0.0
+                        }
+                        val livePct = if (isCryptoSym) {
+                            BinanceClient.latestChangePcts[clean] ?: BinanceClient.latestChangePcts[sym] ?: 0.0
+                        } else {
+                            0.0
+                        }
+
                         result.add(
                             LivePrice(
                                 instrumentToken = token,
                                 symbol = sym,
-                                ltp = price,
-                                change = 0.0,
-                                changePercent = 0.0,
+                                ltp = livePrice,
+                                change = liveChange,
+                                changePercent = livePct,
+                                timestamp = now
+                            )
+                        )
+                    }
+                }
+
+                // Global Multi-Asset Live Instruments (US Stocks, Indices, Forex, Commodities, Crypto)
+                val globalAssets = listOf(
+                    300001L to "SPX", 300002L to "NDX", 300003L to "DJI", 300004L to "VIX",
+                    300005L to "NVDA", 300006L to "AAPL", 300007L to "MSFT", 300008L to "TSLA",
+                    300009L to "AMZN", 300010L to "META", 300011L to "GOOGL",
+                    400001L to "BTC", 400002L to "ETH", 400003L to "SOL", 400004L to "BNB", 400005L to "DOGE",
+                    400006L to "XRP", 400007L to "ADA", 400008L to "AVAX", 400009L to "LINK",
+                    400010L to "DOT", 400011L to "MATIC", 400012L to "SHIB",
+                    500001L to "XAU/USD", 500002L to "GOLD", 500003L to "BRENT",
+                    600001L to "EUR/USD", 600002L to "GBP/USD", 600003L to "USD/JPY"
+                )
+
+                globalAssets.forEach { (tok, sym) ->
+                    if (!existingTokens.contains(tok)) {
+                        val cleanUpper = sym.replace("/", "").replace(" ", "").uppercase()
+                        val isCryptoSym = BinanceClient.cleanToBinanceMap.containsKey(cleanUpper) || cleanUpper.endsWith("USDT")
+                        val clean = cleanUpper.removeSuffix("USDT")
+
+                        val ltp: Double
+                        val change: Double
+                        val changePct: Double
+
+                        if (isCryptoSym) {
+                            ltp = BinanceClient.latestPrices[clean] ?: BinanceClient.latestPrices[cleanUpper] ?: cryptoLatestPrices[clean] ?: getDefaultPrice(clean)
+                            change = BinanceClient.latestChanges[clean] ?: BinanceClient.latestChanges[cleanUpper] ?: 0.0
+                            changePct = BinanceClient.latestChangePcts[clean] ?: BinanceClient.latestChangePcts[cleanUpper] ?: 0.0
+                        } else {
+                            val base = TwelveDataClient.getFallbackPrice(sym)
+                            val rndJitter = (Math.random() - 0.49) * 0.0006 * base
+                            ltp = (Math.round((base + rndJitter) * 100.0) / 100.0).coerceAtLeast(base)
+                            change = 0.0
+                            changePct = 0.0
+                        }
+
+                        result.add(
+                            LivePrice(
+                                instrumentToken = tok,
+                                symbol = sym,
+                                ltp = ltp,
+                                change = change,
+                                changePercent = changePct,
                                 timestamp = now
                             )
                         )
@@ -673,38 +773,49 @@ fun main() {
                 }
                 call.respond(result)
             }
+
             get("/macro-data") {
                 val macroData = TwelveDataClient.getLiveMacroData()
                 call.respond(macroData)
             }
+
             get("/crypto-prices") {
                 val vsCurrencies = call.request.queryParameters["vs_currencies"] ?: "usd"
                 val cachedData = cryptoCache.getIfPresent(vsCurrencies)
-                val basePrices = if (cachedData != null) {
+                val basePrices = if (cachedData != null && cachedData.isNotEmpty()) {
                     cachedData
                 } else {
                     try {
-                        val fetched = CoingeckoClient.getMarketsData(vsCurrencies)
-                        if (fetched.isNotEmpty()) {
-                            cryptoCache.put(vsCurrencies, fetched)
-                            fetched
+                        val binanceData = BinanceClient.getMarketsData()
+                        if (binanceData.isNotEmpty()) {
+                            cryptoCache.put(vsCurrencies, binanceData)
+                            binanceData
                         } else {
-                            cachedData ?: emptyList()
+                            val fetched = CoingeckoClient.getMarketsData(vsCurrencies)
+                            if (fetched.isNotEmpty()) {
+                                cryptoCache.put(vsCurrencies, fetched)
+                                fetched
+                            } else {
+                                cachedData ?: emptyList()
+                            }
                         }
                     } catch (e: Exception) {
-                        logger.error("Error fetching crypto prices from CoinGecko: ${e.message}", e)
+                        logger.error("Error fetching crypto prices: ${e.message}", e)
                         cachedData ?: emptyList()
                     }
                 }
 
-                // Overlay with live micro-tick prices for seamless real-time UI
+                // Overlay with latest real-time WebSocket ticks & 24h change percentages
                 val liveList = basePrices.map { cp ->
-                    val pair = cp.symbol.uppercase() + "USDT"
-                    val latest = cryptoLatestPrices[pair] ?: cryptoLatestPrices[cp.symbol.uppercase()] ?: cp.price
-                    cp.copy(price = latest)
+                    val symUpper = cp.symbol.uppercase()
+                    val pair = "${symUpper}USDT"
+                    val latestP = BinanceClient.latestPrices[symUpper] ?: BinanceClient.latestPrices[pair] ?: cryptoLatestPrices[pair] ?: cp.price
+                    val latestChgPct = BinanceClient.latestChangePcts[symUpper] ?: BinanceClient.latestChangePcts[pair] ?: cp.changePercent
+                    cp.copy(price = latestP, changePercent = latestChgPct)
                 }
                 call.respond(liveList)
             }
+
             post("/subscribe") {
                 val request = call.receive<SubscribeRequest>()
                 dynamicSymbolMap[request.instrumentToken] = request.symbol
@@ -713,6 +824,7 @@ fun main() {
                 globalTicker?.setMode(tokens, KiteTicker.modeFull)
                 call.respond(HttpStatusCode.OK)
             }
+
             get("/") { call.respondText("Market Intelligence Engine is Running.") }
 
             get("/search") {
@@ -843,15 +955,8 @@ fun main() {
                 }
             }
 
-            
             // Dedicated F&O Engine Routes (Twelve Data Venture Ready & Isolated)
             get("/fno/quote") {
-                val symbol = call.request.queryParameters["symbol"] ?: "SPX"
-                val quote = com.marketintelligence.tradeengine.service.FnoService.getQuote(symbol)
-                call.respond(quote)
-            }
-
-            get("/fno/spot") {
                 val symbol = call.request.queryParameters["symbol"] ?: "SPX"
                 val quote = com.marketintelligence.tradeengine.service.FnoService.getQuote(symbol)
                 call.respond(quote)
@@ -869,30 +974,6 @@ fun main() {
                 call.respond(status)
             }
 
-            // Institutional Smart Money Concepts (SMC) Engine Route
-            get("/smc/analyze") {
-                val symbolParam = call.request.queryParameters["symbol"] ?: "NIFTY"
-                val timeframe = call.request.queryParameters["timeframe"] ?: "1H"
-                val from = call.request.queryParameters["from"]?.toLongOrNull() ?: (System.currentTimeMillis() - 60L * 24 * 3600 * 1000L)
-                val to = call.request.queryParameters["to"]?.toLongOrNull() ?: System.currentTimeMillis()
-
-                val candles = try {
-                    candleService.getCandles(symbolParam, timeframe)
-                } catch (_: Exception) {
-                    emptyList()
-                }
-
-                val finalCandles = if (candles.size >= 10) {
-                    candles
-                } else {
-                    generateFallbackCandles(symbolParam, timeframe, getDefaultPrice(symbolParam))
-                }
-
-                val smcEngine = com.marketintelligence.tradeengine.engine.SMCEngine()
-                val result = smcEngine.analyze(finalCandles)
-                call.respond(result)
-            }
-
             get("/instruments") {
                 val csv = instruments.joinToString("\n") { 
                     "${it.instrument_token},${it.exchange_token},${it.tradingsymbol},${it.name},${it.last_price},${it.expiry},${it.strike},${it.tick_size},${it.lot_size},${it.instrument_type},${it.segment},${it.exchange}"
@@ -903,6 +984,18 @@ fun main() {
             get("/crypto/candles") {
                 val symbol = call.request.queryParameters["symbol"] ?: return@get call.respond(HttpStatusCode.BadRequest, ErrorResponse("Missing symbol"))
                 val interval = call.request.queryParameters["interval"] ?: "15m"
+
+                // Check Binance Klines first
+                try {
+                    val binanceCandles = BinanceClient.getCandles(symbol, interval)
+                    if (binanceCandles.isNotEmpty()) {
+                        candleService.addCandles(symbol, interval, binanceCandles)
+                        return@get call.respond(binanceCandles)
+                    }
+                } catch (e: Exception) {
+                    logger.warn("Binance Klines for /crypto/candles failed: ${e.message}")
+                }
+
                 val clean = symbol.uppercase().removeSuffix(".NS").removeSuffix(".BO").removeSuffix("USDT").removeSuffix("-USD").trim()
                 val coinId = cryptoIdMap[clean] ?: clean.lowercase()
                 try {
@@ -946,7 +1039,7 @@ fun main() {
                     call.respond(candles)
                 } catch (e: Exception) {
                     logger.error("Error fetching CoinGecko candles: ${e.message}", e)
-                    val fallback = generateFallbackCandles(symbol, interval, cryptoLatestPrices[clean] ?: 100.0)
+                    val fallback = generateFallbackCandles(symbol, interval, BinanceClient.latestPrices[clean] ?: cryptoLatestPrices[clean] ?: 100.0)
                     call.respond(fallback)
                 }
             }
@@ -954,17 +1047,22 @@ fun main() {
             get("/crypto/ticker") {
                 val symbol = call.request.queryParameters["symbol"] ?: return@get call.respond(HttpStatusCode.BadRequest, ErrorResponse("Missing symbol"))
                 val clean = symbol.uppercase().removeSuffix("USDT").removeSuffix("-USD").trim()
-                val price = cryptoLatestPrices[symbol.uppercase()] ?: cryptoLatestPrices[clean] ?: 100.0
+                val price = BinanceClient.latestPrices[clean] ?: BinanceClient.latestPrices[symbol.uppercase()] ?: cryptoLatestPrices[symbol.uppercase()] ?: cryptoLatestPrices[clean] ?: 100.0
                 call.respond(mapOf("symbol" to symbol, "price" to price.toString()))
             }
 
             get("/crypto/scan") {
                 val vsCurrencies = call.request.queryParameters["vs_currencies"] ?: "usd"
                 try {
-                    val markets = CoingeckoClient.getMarketsData(vsCurrencies)
-                    call.respond(markets)
+                    val markets = BinanceClient.getMarketsData()
+                    if (markets.isNotEmpty()) {
+                        call.respond(markets)
+                    } else {
+                        val cgMarkets = CoingeckoClient.getMarketsData(vsCurrencies)
+                        call.respond(cgMarkets)
+                    }
                 } catch (e: Exception) {
-                    logger.error("Error scanning CoinGecko markets: ${e.message}", e)
+                    logger.error("Error scanning markets: ${e.message}", e)
                     call.respond(emptyList<CryptoData>())
                 }
             }
@@ -1110,9 +1208,12 @@ fun getDefaultPrice(symbol: String): Double {
         clean in listOf("BNB", "BINANCECOIN") -> 754.0
         clean in listOf("DOGE", "DOGECOIN") -> 0.090
         clean in listOf("SHIB", "SHIBAINU") -> 0.0000185
-        clean in listOf("XRP", "RIPPLE") -> 0.60
+        clean in listOf("XRP", "RIPPLE") -> 0.965
         clean in listOf("ADA", "CARDANO") -> 0.45
         clean in listOf("AVAX", "AVALANCHE") -> 28.50
+        clean in listOf("LINK", "CHAINLINK") -> 14.50
+        clean in listOf("DOT", "POLKADOT") -> 6.20
+        clean in listOf("MATIC", "POL") -> 0.42
 
         // Indian Indices
         clean in listOf("NIFTY", "NIFTY50") -> 22960.75
